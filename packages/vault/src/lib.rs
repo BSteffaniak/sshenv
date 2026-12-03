@@ -1759,6 +1759,20 @@ impl Vault {
         )
     }
 
+    /// Encrypt this vault to the bytes of its file, without storage.
+    ///
+    /// For vaults kept somewhere other than a native file, such as one embedded in an
+    /// application: [`Vault::decode_ciphertext`] reads the bytes back. Nothing is written
+    /// or locked, and the vault doesn't track the bytes as its saved snapshot, so a later
+    /// [`Vault::save`] still compares against the file it was loaded from.
+    ///
+    /// # Errors
+    ///
+    /// Returns encoding or encryption errors.
+    pub fn encrypt(&self, data_key: &[u8; DATA_KEY_LEN]) -> Result<Vec<u8>> {
+        self.encrypt_with_keys(data_key, &mut || Ok(generate_data_key()))
+    }
+
     fn save_with_commit_and_keys(
         &self,
         data_key: &[u8; DATA_KEY_LEN],
@@ -1766,6 +1780,17 @@ impl Vault {
         generate_key: &mut dyn FnMut() -> Result<DataKey>,
         commit: impl FnOnce(&[u8], Option<[u8; 32]>) -> Result<()>,
     ) -> Result<()> {
+        let encoded = self.encrypt_with_keys(data_key, generate_key)?;
+        commit(&encoded, expected_digest)?;
+        self.source_digest.set(Some(vault_digest(&encoded)));
+        Ok(())
+    }
+
+    fn encrypt_with_keys(
+        &self,
+        data_key: &[u8; DATA_KEY_LEN],
+        generate_key: &mut dyn FnMut() -> Result<DataKey>,
+    ) -> Result<Vec<u8>> {
         let payload_key = payload_key_for_data_key(data_key.as_slice(), &self.payload_key_factors);
         let plaintext = encode_profiles_for_payload(
             &self.profiles,
@@ -1793,9 +1818,7 @@ impl Vault {
             }
             version => return Err(VaultModelsError::UnsupportedVersion(version).into()),
         };
-        commit(&encoded, expected_digest)?;
-        self.source_digest.set(Some(vault_digest(&encoded)));
-        Ok(())
+        Ok(encoded)
     }
 }
 
@@ -1816,7 +1839,7 @@ fn vault_digest(bytes: &[u8]) -> [u8; 32] {
 /// retaining this owner; use [`Self::save`] to avoid reacquiring the lock.
 pub struct VaultWriter {
     path: std::path::PathBuf,
-    _lock: std::fs::File,
+    _lock: WriterLock,
 }
 
 impl VaultWriter {
@@ -1867,7 +1890,30 @@ impl VaultWriter {
     }
 }
 
-fn lock_vault_writer(path: &Path) -> Result<std::fs::File> {
+/// A vault's native writer lock: `<vault>.lock`, held locked.
+///
+/// On Unix the lock file is removed when the lock is released, so it doesn't outlast
+/// the write. That's safe because acquiring re-checks the path: a writer that waited on
+/// a lock file its holder then removed finds the path gone or replaced, and starts over
+/// with the current one, so only one writer ever holds the lock at the path. Elsewhere
+/// the file is left in place, as an open file can't be removed there.
+struct WriterLock {
+    file: std::fs::File,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    path: std::path::PathBuf,
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // Removed while still held, so no writer can lock it in between. One that
+        // can't be removed is harmless: the next writer reuses it.
+        #[cfg(unix)]
+        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
+    }
+}
+
+fn lock_vault_writer(path: &Path) -> Result<WriterLock> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -1879,6 +1925,7 @@ fn lock_vault_writer(path: &Path) -> Result<std::fs::File> {
         .ok_or_else(|| anyhow::anyhow!("vault filename is missing"))?;
     let mut lock_name = name.to_os_string();
     lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -1886,9 +1933,38 @@ fn lock_vault_writer(path: &Path) -> Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(parent.join(lock_name))?;
-    file.lock()?;
-    Ok(file)
+
+    loop {
+        let file = options.open(&lock_path)?;
+        file.lock()?;
+        if holds_lock_path(&file, &lock_path)? {
+            return Ok(WriterLock {
+                file,
+                path: lock_path,
+            });
+        }
+        // The previous writer removed it while we waited: lock the current one
+    }
+}
+
+/// Whether the locked `file` is still the one at `path`.
+#[cfg(unix)]
+fn holds_lock_path(file: &std::fs::File, path: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let held = file.metadata()?;
+    match fs::symlink_metadata(path) {
+        Ok(current) => Ok(current.dev() == held.dev() && current.ino() == held.ino()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Lock files aren't removed here, so a held one is always the one at its path.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+const fn holds_lock_path(_file: &std::fs::File, _path: &Path) -> Result<bool> {
+    Ok(true)
 }
 
 /// A parsed but still-encrypted vault file.
@@ -2827,6 +2903,109 @@ mod simulator_tests;
 mod tests {
     use super::*;
     use sshenv_vault_models::MAGIC;
+
+    fn ed25519() -> ssh_key::PrivateKey {
+        ssh_key::PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+            .unwrap()
+    }
+
+    #[test]
+    fn an_encrypted_vault_reopens_without_storage() {
+        let private = ed25519();
+        let (mut vault, data_key) =
+            Vault::create(&private.public_key().to_openssh().unwrap()).unwrap();
+        vault
+            .profiles
+            .set("app", "TOKEN", "secret-value".to_owned());
+
+        let bytes = vault.encrypt(&data_key).unwrap();
+
+        let identity = private.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        let (opened, _) = Vault::unlock_with_identity_strings(
+            Vault::decode_ciphertext(&bytes).unwrap(),
+            &[identity.as_str()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            opened
+                .profiles
+                .get("app")
+                .and_then(|vars| vars.get("TOKEN")),
+            Some(&"secret-value".to_owned())
+        );
+    }
+
+    #[test]
+    fn encrypting_leaves_saving_to_the_vault_file_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("vault");
+        let private = ed25519();
+        let (mut vault, data_key) =
+            Vault::create(&private.public_key().to_openssh().unwrap()).unwrap();
+        vault.save(&path, &data_key).unwrap();
+
+        vault.profiles.set("app", "TOKEN", "value".to_owned());
+        vault.encrypt(&data_key).unwrap();
+
+        // Still the file's snapshot: saving doesn't see a conflict
+        vault.save(&path, &data_key).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_lock_is_removed_once_released() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("vault");
+        let lock_path = temp.path().join("vault.lock");
+        let private = ed25519();
+        let (vault, data_key) = Vault::create(&private.public_key().to_openssh().unwrap()).unwrap();
+
+        vault.save(&path, &data_key).unwrap();
+        assert!(!lock_path.exists());
+
+        let writer = VaultWriter::acquire(&path).unwrap();
+        assert!(lock_path.exists());
+        drop(writer);
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn writers_stay_exclusive_while_lock_files_come_and_go() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = Arc::new(temp.path().join("vault"));
+        let active = Arc::new(AtomicUsize::new(0));
+        let overlaps = Arc::new(AtomicUsize::new(0));
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = Arc::clone(&path);
+                let active = Arc::clone(&active);
+                let overlaps = Arc::clone(&overlaps);
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        let writer = VaultWriter::acquire(&path).unwrap();
+                        if active.fetch_add(1, Ordering::SeqCst) != 0 {
+                            overlaps.fetch_add(1, Ordering::SeqCst);
+                        }
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        drop(writer);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn insert_if_absent_preserves_existing_value() {
