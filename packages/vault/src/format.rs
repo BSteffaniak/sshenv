@@ -326,8 +326,8 @@ mod tests {
         let bytes = encode(header, &[], &[]).expect("encode");
         let parsed = parse(&bytes).expect("parse");
         assert_eq!(parsed.header, header);
-        assert!(parsed.recipients.is_empty());
-        assert!(parsed.payload.is_empty());
+        assert_eq!(parsed.recipients.len(), 0);
+        assert_eq!(parsed.payload.len(), 0);
     }
 
     #[test]

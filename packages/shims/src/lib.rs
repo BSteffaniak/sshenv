@@ -350,7 +350,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing.toml");
         let f = load_bindings(&path).unwrap();
-        assert!(f.bindings.is_empty());
+        assert_eq!(f.bindings.len(), 0);
         assert!(f.shim_dir.is_none());
     }
 
