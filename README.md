@@ -135,7 +135,7 @@ vault, device-seal, CLI, and shim I/O still use real files. Never initialize tho
 stores against test locations unless real I/O is intentional.
 
 ```sh
-cargo fmt --all
+clippier fmt
 cargo build --locked
 cargo test --all --locked
 cargo clippy --all-targets --all-features -- -D warnings

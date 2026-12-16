@@ -19,7 +19,7 @@ packages/
 - `cargo build`
 - `cargo test --all`
 - `cargo clippy --all-targets --all-features -- -D warnings`
-- `cargo fmt --all`
+- `clippier fmt`
 - `cargo deny check` (if `cargo-deny` is installed)
 
 ## Conventions
